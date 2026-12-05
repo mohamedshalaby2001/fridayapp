@@ -140,27 +140,31 @@ class MainActivity : ComponentActivity() {
                 onDismiss = { selectedInvoice = null },
                 onReprint = {
                     val invoice = selectedInvoice!!
-                    val date = SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault()).format(Date(invoice.createdAt))
-                    val receipt = buildList {
-                        add("Friday")
-                        add("فاتورة مبيعات #${invoice.id}")
-                        add(date)
-                        if (invoice.customer.isNotBlank()) add("العميل: ${invoice.customer}")
-                        if (invoice.phone.isNotBlank()) add("الهاتف: ${invoice.phone}")
-                        add("------------------------")
-                        selectedInvoiceLines.forEach { line ->
-                            add("${line.productName}")
-                            add("${line.quantity} × ${money(line.unitPrice)} = ${money(line.lineTotal)}")
-                        }
-                        add("------------------------")
-                        add("الإجمالي: ${money(invoice.total)}")
-                        add("شكراً لزيارتكم")
+                    val date = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(invoice.createdAt))
+                    val items = selectedInvoiceLines.map { line ->
+                        val sku = products.find { it.name == line.productName }?.sku.orEmpty()
+                        ReceiptItem(
+                            name = line.productName,
+                            sku = sku,
+                            qty = line.quantity,
+                            unit = "Carton",
+                            unitPrice = line.unitPrice,
+                            lineTotal = line.lineTotal
+                        )
                     }
-                    runCatching { printer.printArabicReceipt(receipt, 80) }
+                    runCatching {
+                        printer.printDeliveryNote(
+                            date = date,
+                            customer = invoice.customer,
+                            addressOrPhone = invoice.phone,
+                            items = items,
+                            total = invoice.total,
+                            paperWidthMm = 80
+                        )
+                    }
                         .onSuccess { message = "تم إرسال الفاتورة للطابعة" }
                         .onFailure { message = "تعذرت إعادة الطباعة: ${it.message}" }
                 }
-            )
             if (showAdd) AddProductDialog(
                 onDismiss = { showAdd = false },
                 onSave = { name, sku, price, stock ->
