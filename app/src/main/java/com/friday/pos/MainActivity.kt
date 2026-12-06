@@ -165,6 +165,7 @@ class MainActivity : ComponentActivity() {
                         .onSuccess { message = "تم إرسال الفاتورة للطابعة" }
                         .onFailure { message = "تعذرت إعادة الطباعة: ${it.message}" }
                 }
+            )
             if (showAdd) AddProductDialog(
                 onDismiss = { showAdd = false },
                 onSave = { name, sku, price, stock ->
