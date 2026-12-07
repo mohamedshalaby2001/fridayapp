@@ -1,8 +1,12 @@
 package com.friday.pos
 
 import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.bluetooth.BluetoothDevice
 import android.content.Context
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -16,9 +20,11 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -32,7 +38,34 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        createNotificationChannel()
         setContent { FridayRoot() }
+    }
+
+    private fun createNotificationChannel() {
+        val channel = NotificationChannel(
+            "friday_requests",
+            "طلبات المخزون",
+            NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+            description = "إشعارات طلبات البضاعة الجديدة من المندوبين"
+        }
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.createNotificationChannel(channel)
+    }
+
+    private fun showStockRequestNotification(repName: String, countItems: Int) {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) return
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val notif = Notification.Builder(this, "friday_requests")
+            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setContentTitle("طلب بضاعة جديد بانتظار الموافقة")
+            .setContentText("أرسل $repName طلب مخزون ($countItems صنف)")
+            .setAutoCancel(true)
+            .build()
+        nm.notify((System.currentTimeMillis() % 100000).toInt(), notif)
     }
 
     @Composable
@@ -151,10 +184,7 @@ class MainActivity : ComponentActivity() {
                     else Text("دخول")
                 }
                 Spacer(Modifier.height(16.dp))
-                Text(
-                    "الدخول الافتراضي للمدير: admin / 1234",
-                    style = MaterialTheme.typography.bodySmall
-                )
+                Text("الدخول الافتراضي للمدير: admin / 1234", style = MaterialTheme.typography.bodySmall)
             }
         }
     }
@@ -164,37 +194,77 @@ class MainActivity : ComponentActivity() {
     private fun FridayApp(user: AppUser, onForceLogout: (String) -> Unit) {
         val isAdmin = user.role == "admin"
         var tab by remember { mutableStateOf(0) }
+        var adminStockSubTab by remember { mutableStateOf(0) } // 0 = Catalog, 1 = Rep Stock
+        var isRefreshing by remember { mutableStateOf(false) }
+
+        var catalog by remember { mutableStateOf(emptyList<CatalogProduct>()) }
         var products by remember { mutableStateOf(emptyList<CloudProduct>()) }
         var requests by remember { mutableStateOf(emptyList<StockRequest>()) }
         var invoices by remember { mutableStateOf(emptyList<CloudInvoice>()) }
         var allUsers by remember { mutableStateOf(emptyList<AppUser>()) }
         var message by remember { mutableStateOf("") }
 
-        var showAddOrRequest by remember { mutableStateOf(false) }
+        var seenPendingIds by remember { mutableStateOf<Set<String>?>(null) }
+
+        var showCatalogDialog by remember { mutableStateOf<CatalogProduct?>(null) }
+        var showNewCatalogDialog by remember { mutableStateOf(false) }
+        var deletingCatalog by remember { mutableStateOf<CatalogProduct?>(null) }
+
+        var showBatchRequestDialog by remember { mutableStateOf(false) }
         var showInvoice by remember { mutableStateOf(false) }
         var showPrinter by remember { mutableStateOf(false) }
         var showAddUser by remember { mutableStateOf<AppUser?>(null) }
         var showNewUserDialog by remember { mutableStateOf(false) }
-        var editingProduct by remember { mutableStateOf<CloudProduct?>(null) }
-        var deletingProduct by remember { mutableStateOf<CloudProduct?>(null) }
+        var editingRepProduct by remember { mutableStateOf<CloudProduct?>(null) }
+        var deletingRepProduct by remember { mutableStateOf<CloudProduct?>(null) }
         var selectedInvoice by remember { mutableStateOf<CloudInvoice?>(null) }
         var selectedPrinter by remember { mutableStateOf<BluetoothDevice?>(null) }
         val scope = rememberCoroutineScope()
 
-        // Real-time listeners (including instant remote disable check)
+        val permissions = rememberLauncherForActivityResult(
+            ActivityResultContracts.RequestMultiplePermissions()
+        ) { }
+
+        // Ask for Notification permission on Android 13+ for Admin
+        LaunchedEffect(isAdmin) {
+            if (isAdmin && Build.VERSION.SDK_INT >= 33) {
+                permissions.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS))
+            }
+        }
+
+        // Real-time listeners
         DisposableEffect(user.username) {
             val uReg = repo.listenToUser(user.username) { fresh ->
                 if (fresh != null && !fresh.isActive) {
                     onForceLogout("تم إيقاف حسابك من قِبل الإدارة")
                 }
             }
+            val cReg = repo.listenCatalog { catalog = it }
             val pReg = repo.listenProducts(user) { products = it }
-            val rReg = repo.listenStockRequests(user) { requests = it }
+            val rReg = repo.listenStockRequests(user) { newList ->
+                if (isAdmin) {
+                    val currentPending = newList.filter { it.status == "pending" }
+                    val currentIds = currentPending.map { it.id }.toSet()
+                    if (seenPendingIds == null) {
+                        seenPendingIds = currentIds
+                    } else {
+                        val added = currentPending.filter { it.id !in seenPendingIds!! }
+                        if (added.isNotEmpty()) {
+                            val latest = added.first()
+                            val countItems = if (latest.items.isNotEmpty()) latest.items.size else 1
+                            showStockRequestNotification(latest.repName.ifBlank { latest.repUsername }, countItems)
+                        }
+                        seenPendingIds = currentIds
+                    }
+                }
+                requests = newList
+            }
             val iReg = repo.listenInvoices(user) { invoices = it }
             val allUReg = if (isAdmin) repo.listenAllUsers { allUsers = it } else null
 
             onDispose {
                 uReg.remove()
+                cReg.remove()
                 pReg.remove()
                 rReg.remove()
                 iReg.remove()
@@ -202,12 +272,7 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        val permissions = rememberLauncherForActivityResult(
-            ActivityResultContracts.RequestMultiplePermissions()
-        ) { }
-
         val pendingCount = requests.count { it.status == "pending" }
-        val reps = allUsers.filter { it.role != "admin" }
 
         Scaffold(
             topBar = {
@@ -251,213 +316,311 @@ class MainActivity : ComponentActivity() {
                 }
             }
         ) { padding ->
-            Column(Modifier.fillMaxSize().padding(padding).padding(16.dp)) {
-                when (tab) {
-                    0 -> {
-                        Text("أهلاً بك، ${user.repName.ifBlank { user.username }}", style = MaterialTheme.typography.headlineSmall)
-                        Spacer(Modifier.height(12.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            SummaryCard("الأصناف", products.size.toString(), Modifier.weight(1f))
-                            SummaryCard("الفواتير", invoices.size.toString(), Modifier.weight(1f))
-                            SummaryCard("المبيعات", money(invoices.sumOf { it.total }), Modifier.weight(1.3f))
-                        }
-                        Spacer(Modifier.height(14.dp))
-                        Button(onClick = { showInvoice = true }, modifier = Modifier.fillMaxWidth()) {
-                            Icon(Icons.Default.Add, null); Spacer(Modifier.width(8.dp)); Text("إنشاء فاتورة مبيعات")
-                        }
-                        OutlinedButton(onClick = { showAddOrRequest = true }, modifier = Modifier.fillMaxWidth()) {
-                            Icon(Icons.Default.AddBox, null); Spacer(Modifier.width(8.dp))
-                            Text(if (isAdmin) "إضافة بضاعة للمخزون" else "طلب إضافة بضاعة (بانتظار الموافقة)")
-                        }
-                        Spacer(Modifier.height(10.dp))
-                        Text("آخر الفواتير", style = MaterialTheme.typography.titleMedium)
-                        InvoiceList(invoices.take(5), showRep = isAdmin, onSelect = { selectedInvoice = it })
+            PullToRefreshBox(
+                isRefreshing = isRefreshing,
+                onRefresh = {
+                    scope.launch {
+                        isRefreshing = true
+                        runCatching { repo.fetchRefresh(user) }
+                            .onSuccess { bundle ->
+                                catalog = bundle.catalog
+                                products = bundle.products
+                                requests = bundle.requests
+                                invoices = bundle.invoices
+                                if (isAdmin) allUsers = bundle.users
+                            }
+                            .onFailure { message = "تعذر التحديث: ${it.message}" }
+                        isRefreshing = false
                     }
+                },
+                modifier = Modifier.fillMaxSize().padding(padding)
+            ) {
+                Column(Modifier.fillMaxSize().padding(16.dp)) {
+                    when (tab) {
+                        0 -> {
+                            Text("أهلاً بك، ${user.repName.ifBlank { user.username }}", style = MaterialTheme.typography.headlineSmall)
+                            Spacer(Modifier.height(12.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                SummaryCard("الأصناف", products.size.toString(), Modifier.weight(1f))
+                                SummaryCard("الفواتير", invoices.size.toString(), Modifier.weight(1f))
+                                SummaryCard("المبيعات", money(invoices.sumOf { it.total }), Modifier.weight(1.3f))
+                            }
+                            Spacer(Modifier.height(14.dp))
+                            Button(onClick = { showInvoice = true }, modifier = Modifier.fillMaxWidth()) {
+                                Icon(Icons.Default.Add, null); Spacer(Modifier.width(8.dp)); Text("إنشاء فاتورة مبيعات")
+                            }
+                            if (isAdmin) {
+                                OutlinedButton(onClick = { showNewCatalogDialog = true }, modifier = Modifier.fillMaxWidth()) {
+                                    Icon(Icons.Default.AddBox, null); Spacer(Modifier.width(8.dp)); Text("إضافة صنف جديد للكتالوج")
+                                }
+                            } else {
+                                OutlinedButton(onClick = { showBatchRequestDialog = true }, modifier = Modifier.fillMaxWidth()) {
+                                    Icon(Icons.Default.AddBox, null); Spacer(Modifier.width(8.dp)); Text("طلب بضاعة للمخزون (دفعة واحدة)")
+                                }
+                            }
+                            Spacer(Modifier.height(10.dp))
+                            Text("آخر الفواتير", style = MaterialTheme.typography.titleMedium)
+                            InvoiceList(invoices.take(10), showRep = isAdmin, onSelect = { selectedInvoice = it })
+                        }
 
-                    1 -> {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text("إدارة المخزون", style = MaterialTheme.typography.titleLarge)
-                            Button(onClick = { showAddOrRequest = true }) {
-                                Icon(Icons.Default.Add, null)
-                                Spacer(Modifier.width(4.dp))
-                                Text(if (isAdmin) "إضافة صنف" else "طلب بضاعة")
+                        1 -> {
+                            if (isAdmin) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    FilterChip(
+                                        selected = adminStockSubTab == 0,
+                                        onClick = { adminStockSubTab = 0 },
+                                        label = { Text("كتالوج المنتجات والأسعار (${catalog.size})") },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    FilterChip(
+                                        selected = adminStockSubTab == 1,
+                                        onClick = { adminStockSubTab = 1 },
+                                        label = { Text("مخزون المندوبين (${products.size})") },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                                Spacer(Modifier.height(8.dp))
+
+                                if (adminStockSubTab == 0) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text("كتالوج الأصناف", style = MaterialTheme.typography.titleLarge)
+                                        Button(onClick = { showNewCatalogDialog = true }) {
+                                            Icon(Icons.Default.Add, null)
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("صنف جديد")
+                                        }
+                                    }
+                                    Spacer(Modifier.height(8.dp))
+                                    LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        items(catalog, key = { it.id }) { c ->
+                                            Card(Modifier.fillMaxWidth()) {
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth().padding(12.dp),
+                                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    Column(Modifier.weight(1f)) {
+                                                        Text(c.name, style = MaterialTheme.typography.titleMedium)
+                                                        if (c.sku.isNotBlank()) Text("رقم الصنف: ${c.sku}", style = MaterialTheme.typography.bodySmall)
+                                                        Text("سعر البيع: ${money(c.price)}", style = MaterialTheme.typography.bodyMedium)
+                                                    }
+                                                    Row {
+                                                        IconButton(onClick = { showCatalogDialog = c }) {
+                                                            Icon(Icons.Default.Edit, contentDescription = "تعديل")
+                                                        }
+                                                        IconButton(onClick = { deletingCatalog = c }) {
+                                                            Icon(Icons.Default.Delete, contentDescription = "حذف", tint = MaterialTheme.colorScheme.error)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        items(products, key = { it.id }) { p ->
+                                            Card(Modifier.fillMaxWidth()) {
+                                                Column(Modifier.padding(12.dp)) {
+                                                    Row(
+                                                        modifier = Modifier.fillMaxWidth(),
+                                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                                        verticalAlignment = Alignment.CenterVertically
+                                                    ) {
+                                                        Column(Modifier.weight(1f)) {
+                                                            Text(p.name, style = MaterialTheme.typography.titleMedium)
+                                                            Text("المندوب: ${p.ownerUsername} | السعر: ${money(p.price)}", style = MaterialTheme.typography.bodySmall)
+                                                        }
+                                                        Row {
+                                                            IconButton(onClick = { editingRepProduct = p }) {
+                                                                Icon(Icons.Default.Edit, contentDescription = "تعديل الكمية")
+                                                            }
+                                                            IconButton(onClick = { deletingRepProduct = p }) {
+                                                                Icon(Icons.Default.Delete, contentDescription = "حذف", tint = MaterialTheme.colorScheme.error)
+                                                            }
+                                                        }
+                                                    }
+                                                    Spacer(Modifier.height(6.dp))
+                                                    HorizontalDivider()
+                                                    Spacer(Modifier.height(6.dp))
+                                                    Row(
+                                                        modifier = Modifier.fillMaxWidth(),
+                                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                                        verticalAlignment = Alignment.CenterVertically
+                                                    ) {
+                                                        Text("الكمية: ${p.stock}", style = MaterialTheme.typography.bodyLarge)
+                                                        Row {
+                                                            FilledTonalIconButton(
+                                                                enabled = p.stock > 0,
+                                                                onClick = { scope.launch { repo.adminSaveProduct(p.copy(stock = p.stock - 1)) } }
+                                                            ) { Icon(Icons.Default.Remove, null) }
+                                                            Spacer(Modifier.width(6.dp))
+                                                            FilledTonalIconButton(
+                                                                onClick = { scope.launch { repo.adminSaveProduct(p.copy(stock = p.stock + 1)) } }
+                                                            ) { Icon(Icons.Default.Add, null) }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                // Rep Stock Tab (Read-only prices, batch request button)
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text("مخزوني المتاح", style = MaterialTheme.typography.titleLarge)
+                                    Button(onClick = { showBatchRequestDialog = true }) {
+                                        Icon(Icons.Default.Add, null)
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("طلب بضاعة")
+                                    }
+                                }
+                                Spacer(Modifier.height(8.dp))
+                                LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    items(products, key = { it.id }) { p ->
+                                        Card(Modifier.fillMaxWidth()) {
+                                            Column(Modifier.padding(12.dp)) {
+                                                Text(p.name, style = MaterialTheme.typography.titleMedium)
+                                                if (p.sku.isNotBlank()) Text("رقم الصنف: ${p.sku}", style = MaterialTheme.typography.bodySmall)
+                                                Text("السعر: ${money(p.price)} | المتاح: ${p.stock}", style = MaterialTheme.typography.bodyMedium)
+                                            }
+                                        }
+                                    }
+                                    if (requests.isNotEmpty()) {
+                                        item {
+                                            Spacer(Modifier.height(10.dp))
+                                            Text("طلباتي المرسلة للإدارة", style = MaterialTheme.typography.titleMedium)
+                                        }
+                                        items(requests, key = { it.id }) { req ->
+                                            val statusLabel = when (req.status) {
+                                                "approved" -> "تمت الموافقة ✅"
+                                                "rejected" -> "مرفوض ❌"
+                                                else -> "بانتظار موافقة الإدارة ⏳"
+                                            }
+                                            val summary = if (req.items.isNotEmpty()) {
+                                                req.items.joinToString(" • ") { "${it.productName} (${it.requestedQty})" }
+                                            } else {
+                                                "${req.productName} (${req.requestedQty})"
+                                            }
+                                            Card(Modifier.fillMaxWidth()) {
+                                                Column(Modifier.padding(12.dp)) {
+                                                    Text(statusLabel, style = MaterialTheme.typography.titleSmall)
+                                                    Text(summary, style = MaterialTheme.typography.bodySmall)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
-                        Spacer(Modifier.height(8.dp))
-                        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            items(products, key = { it.id }) { p ->
-                                Card(modifier = Modifier.fillMaxWidth()) {
-                                    Column(Modifier.padding(12.dp)) {
+
+                        2 -> {
+                            Text(if (isAdmin) "سجل فواتير كل المندوبين" else "سجل فواتيري", style = MaterialTheme.typography.titleLarge)
+                            Spacer(Modifier.height(8.dp))
+                            InvoiceList(invoices, showRep = isAdmin, onSelect = { selectedInvoice = it })
+                        }
+
+                        3 -> {
+                            LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                item {
+                                    Text("طلبات البضاعة بانتظار الموافقة ($pendingCount)", style = MaterialTheme.typography.titleMedium)
+                                }
+                                val pendingList = requests.filter { it.status == "pending" }
+                                if (pendingList.isEmpty()) {
+                                    item { Text("لا توجد طلبات معلقة حالياً", style = MaterialTheme.typography.bodyMedium) }
+                                } else {
+                                    items(pendingList, key = { it.id }) { req ->
+                                        Card(Modifier.fillMaxWidth()) {
+                                            Column(Modifier.padding(12.dp)) {
+                                                Text("المندوب: ${req.repName} (@${req.repUsername})", style = MaterialTheme.typography.titleSmall)
+                                                Spacer(Modifier.height(4.dp))
+                                                val displayItems = if (req.items.isNotEmpty()) {
+                                                    req.items
+                                                } else {
+                                                    listOf(RequestLine(req.productId, req.productName, req.sku, req.price, req.requestedQty))
+                                                }
+                                                displayItems.forEach { line ->
+                                                    Text("• ${line.productName} — الكمية: ${line.requestedQty} (${money(line.price)})")
+                                                }
+                                                Spacer(Modifier.height(8.dp))
+                                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                    Button(
+                                                        onClick = {
+                                                            scope.launch {
+                                                                runCatching { repo.approveStockRequest(req) }
+                                                                    .onSuccess { message = "تمت الموافقة وإضافة البضاعة للمندوب" }
+                                                                    .onFailure { message = it.message ?: "تعذر تنفيذ الموافقة" }
+                                                            }
+                                                        },
+                                                        modifier = Modifier.weight(1f)
+                                                    ) { Text("موافقة ✅") }
+                                                    OutlinedButton(
+                                                        onClick = {
+                                                            scope.launch {
+                                                                runCatching { repo.rejectStockRequest(req) }
+                                                                    .onSuccess { message = "تم رفض الطلب" }
+                                                            }
+                                                        },
+                                                        modifier = Modifier.weight(1f)
+                                                    ) { Text("رفض ❌") }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                item {
+                                    Spacer(Modifier.height(10.dp))
+                                    HorizontalDivider()
+                                    Spacer(Modifier.height(10.dp))
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text("إدارة المندوبين والمستخدمين", style = MaterialTheme.typography.titleMedium)
+                                        Button(onClick = { showNewUserDialog = true }) { Text("+ مندوب") }
+                                    }
+                                }
+                                items(allUsers, key = { it.username }) { u ->
+                                    Card(Modifier.fillMaxWidth()) {
                                         Row(
-                                            modifier = Modifier.fillMaxWidth(),
+                                            modifier = Modifier.fillMaxWidth().padding(12.dp),
                                             horizontalArrangement = Arrangement.SpaceBetween,
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
                                             Column(Modifier.weight(1f)) {
-                                                Text(p.name, style = MaterialTheme.typography.titleMedium)
-                                                if (p.sku.isNotBlank()) Text("كود: ${p.sku}", style = MaterialTheme.typography.bodySmall)
-                                                if (isAdmin) Text("المندوب: ${p.ownerUsername}", style = MaterialTheme.typography.bodySmall)
-                                                Text("السعر: ${money(p.price)}", style = MaterialTheme.typography.bodyMedium)
-                                            }
-                                            if (isAdmin) {
-                                                Row {
-                                                    IconButton(onClick = { editingProduct = p }) {
-                                                        Icon(Icons.Default.Edit, contentDescription = "تعديل")
-                                                    }
-                                                    IconButton(onClick = { deletingProduct = p }) {
-                                                        Icon(Icons.Default.Delete, contentDescription = "حذف", tint = MaterialTheme.colorScheme.error)
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        Spacer(Modifier.height(6.dp))
-                                        HorizontalDivider()
-                                        Spacer(Modifier.height(6.dp))
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Text("المتاح بالمخزون: ${p.stock}", style = MaterialTheme.typography.bodyLarge)
-                                            if (isAdmin) {
-                                                Row {
-                                                    FilledTonalIconButton(
-                                                        enabled = p.stock > 0,
-                                                        onClick = {
-                                                            scope.launch { repo.adminSaveProduct(p.copy(stock = p.stock - 1)) }
-                                                        }
-                                                    ) { Icon(Icons.Default.Remove, contentDescription = "تقليل") }
-                                                    Spacer(Modifier.width(6.dp))
-                                                    FilledTonalIconButton(
-                                                        onClick = {
-                                                            scope.launch { repo.adminSaveProduct(p.copy(stock = p.stock + 1)) }
-                                                        }
-                                                    ) { Icon(Icons.Default.Add, contentDescription = "زيادة") }
-                                                }
-                                            } else {
-                                                OutlinedButton(
-                                                    onClick = { editingProduct = p }
-                                                ) { Text("طلب زيادة كمية") }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            if (!isAdmin && requests.isNotEmpty()) {
-                                item {
-                                    Spacer(Modifier.height(10.dp))
-                                    Text("طلبات البضاعة المرسلة للإدارة", style = MaterialTheme.typography.titleMedium)
-                                }
-                                items(requests, key = { it.id }) { req ->
-                                    val statusLabel = when (req.status) {
-                                        "approved" -> "تمت الموافقة ✅"
-                                        "rejected" -> "مرفوض ❌"
-                                        else -> "بانتظار موافقة الإدارة ⏳"
-                                    }
-                                    ListItem(
-                                        headlineContent = { Text("${req.productName} (+${req.requestedQty})") },
-                                        supportingContent = { Text(statusLabel) }
-                                    )
-                                    HorizontalDivider()
-                                }
-                            }
-                        }
-                    }
-
-                    2 -> {
-                        Text(if (isAdmin) "سجل فواتير كل المندوبين" else "سجل فواتيري", style = MaterialTheme.typography.titleLarge)
-                        Spacer(Modifier.height(8.dp))
-                        InvoiceList(invoices, showRep = isAdmin, onSelect = { selectedInvoice = it })
-                    }
-
-                    3 -> {
-                        LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            item {
-                                Text("طلبات البضاعة بانتظار الموافقة ($pendingCount)", style = MaterialTheme.typography.titleMedium)
-                            }
-                            val pendingList = requests.filter { it.status == "pending" }
-                            if (pendingList.isEmpty()) {
-                                item { Text("لا توجد طلبات معلقة حالياً", style = MaterialTheme.typography.bodyMedium) }
-                            } else {
-                                items(pendingList, key = { it.id }) { req ->
-                                    Card(Modifier.fillMaxWidth()) {
-                                        Column(Modifier.padding(12.dp)) {
-                                            Text("المندوب: ${req.repName} (${req.repUsername})", style = MaterialTheme.typography.titleSmall)
-                                            Text("الصنف: ${req.productName} | كود: ${req.sku.ifBlank { "—" }}")
-                                            Text("الكمية المطلوبة: ${req.requestedQty} | السعر: ${money(req.price)}")
-                                            Spacer(Modifier.height(8.dp))
-                                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                                Button(
-                                                    onClick = {
-                                                        scope.launch {
-                                                            runCatching { repo.approveStockRequest(req) }
-                                                                .onSuccess { message = "تمت الموافقة وإضافة الكمية للمندوب" }
-                                                                .onFailure { message = it.message ?: "تعذر تنفيذ الموافقة" }
-                                                        }
-                                                    },
-                                                    modifier = Modifier.weight(1f)
-                                                ) { Text("موافقة ✅") }
-                                                OutlinedButton(
-                                                    onClick = {
-                                                        scope.launch {
-                                                            runCatching { repo.rejectStockRequest(req) }
-                                                                .onSuccess { message = "تم رفض الطلب" }
-                                                        }
-                                                    },
-                                                    modifier = Modifier.weight(1f)
-                                                ) { Text("رفض ❌") }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            item {
-                                Spacer(Modifier.height(10.dp))
-                                HorizontalDivider()
-                                Spacer(Modifier.height(10.dp))
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text("إدارة المندوبين والمستخدمين", style = MaterialTheme.typography.titleMedium)
-                                    Button(onClick = { showNewUserDialog = true }) { Text("+ مندوب") }
-                                }
-                            }
-                            items(allUsers, key = { it.username }) { u ->
-                                Card(Modifier.fillMaxWidth()) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth().padding(12.dp),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Column(Modifier.weight(1f)) {
-                                            Text("${u.repName.ifBlank { u.username }} (@${u.username})", style = MaterialTheme.typography.titleSmall)
-                                            Text(
-                                                if (u.role == "admin") "مدير النظام" else "كود: ${u.repCode.ifBlank { "—" }} | ${u.repPhone.ifBlank { "—" }}",
-                                                style = MaterialTheme.typography.bodySmall
-                                            )
-                                        }
-                                        Row(verticalAlignment = Alignment.CenterVertically) {
-                                            IconButton(onClick = { showAddUser = u }) {
-                                                Icon(Icons.Default.Edit, contentDescription = "تعديل")
-                                            }
-                                            if (u.username != "admin") {
-                                                Switch(
-                                                    checked = u.isActive,
-                                                    onCheckedChange = { active ->
-                                                        scope.launch {
-                                                            repo.setUserActive(u.username, active)
-                                                            message = if (active) "تم تفعيل ${u.username}" else "تم إيقاف ${u.username}"
-                                                        }
-                                                    }
+                                                Text("${u.repName.ifBlank { u.username }} (@${u.username})", style = MaterialTheme.typography.titleSmall)
+                                                Text(
+                                                    if (u.role == "admin") "مدير النظام" else "كود: ${u.repCode.ifBlank { "—" }} | ${u.repPhone.ifBlank { "—" }}",
+                                                    style = MaterialTheme.typography.bodySmall
                                                 )
+                                            }
+                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                IconButton(onClick = { showAddUser = u }) {
+                                                    Icon(Icons.Default.Edit, contentDescription = "تعديل")
+                                                }
+                                                if (u.username != "admin") {
+                                                    Switch(
+                                                        checked = u.isActive,
+                                                        onCheckedChange = { active ->
+                                                            scope.launch {
+                                                                repo.setUserActive(u.username, active)
+                                                                message = if (active) "تم تفعيل ${u.username}" else "تم إيقاف ${u.username}"
+                                                            }
+                                                        }
+                                                    )
+                                                }
                                             }
                                         }
                                     }
@@ -477,14 +640,7 @@ class MainActivity : ComponentActivity() {
                 onReprint = {
                     val date = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(inv.createdAt))
                     val items = inv.items.map {
-                        ReceiptItem(
-                            name = it.productName,
-                            sku = it.sku,
-                            qty = it.quantity,
-                            unit = "Carton",
-                            unitPrice = it.unitPrice,
-                            lineTotal = it.lineTotal
-                        )
+                        ReceiptItem(it.productName, it.sku, it.quantity, "Carton", it.unitPrice, it.lineTotal)
                     }
                     runCatching {
                         printer.printDeliveryNote(
@@ -507,79 +663,90 @@ class MainActivity : ComponentActivity() {
             )
         }
 
-        if (showAddOrRequest) AddOrRequestProductDialog(
-            isAdmin = isAdmin,
-            reps = reps,
-            defaultOwner = user.username,
-            onDismiss = { showAddOrRequest = false },
-            onSave = { owner, name, sku, price, stock ->
-                scope.launch {
-                    runCatching {
-                        if (isAdmin) {
-                            repo.adminSaveProduct(
-                                CloudProduct(ownerUsername = owner, name = name, sku = sku, price = price, stock = stock)
-                            )
-                            message = "تمت إضافة الصنف للمخزون"
-                        } else {
-                            repo.submitStockRequest(user, "", name, sku, price, stock)
-                            message = "تم إرسال طلب البضاعة للإدارة بانتظار الموافقة"
-                        }
-                    }.onFailure { message = it.message ?: "حدث خطأ" }
-                    showAddOrRequest = false
+        if (showNewCatalogDialog || showCatalogDialog != null) {
+            CatalogProductDialog(
+                existing = showCatalogDialog,
+                onDismiss = { showNewCatalogDialog = false; showCatalogDialog = null },
+                onSave = { prod ->
+                    scope.launch {
+                        runCatching { repo.adminSaveCatalogProduct(prod) }
+                            .onSuccess { message = "تم حفظ الصنف في الكتالوج" }
+                            .onFailure { message = it.message ?: "تعذر الحفظ" }
+                        showNewCatalogDialog = false
+                        showCatalogDialog = null
+                    }
                 }
-            }
-        )
-
-        if (editingProduct != null) {
-            val prod = editingProduct!!
-            if (isAdmin) {
-                EditProductDialog(
-                    product = prod,
-                    onDismiss = { editingProduct = null },
-                    onSave = { updated ->
-                        scope.launch {
-                            repo.adminSaveProduct(updated)
-                            editingProduct = null
-                            message = "تم تحديث الصنف"
-                        }
-                    }
-                )
-            } else {
-                RequestRestockDialog(
-                    product = prod,
-                    onDismiss = { editingProduct = null },
-                    onSubmit = { qty ->
-                        scope.launch {
-                            runCatching {
-                                repo.submitStockRequest(user, prod.id, prod.name, prod.sku, prod.price, qty)
-                            }
-                                .onSuccess { message = "تم إرسال طلب زيادة الكمية للإدارة" }
-                                .onFailure { message = it.message ?: "تعذر إرسال الطلب" }
-                            editingProduct = null
-                        }
-                    }
-                )
-            }
+            )
         }
 
-        if (deletingProduct != null) AlertDialog(
-            onDismissRequest = { deletingProduct = null },
-            title = { Text("حذف الصنف") },
-            text = { Text("هل أنت متأكد من حذف \"${deletingProduct!!.name}\"؟") },
+        if (deletingCatalog != null) AlertDialog(
+            onDismissRequest = { deletingCatalog = null },
+            title = { Text("حذف من الكتالوج") },
+            text = { Text("هل تريد حذف \"${deletingCatalog!!.name}\" من كتالوج المنتجات؟") },
             confirmButton = {
                 Button(
                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
                     onClick = {
-                        val target = deletingProduct!!
+                        val target = deletingCatalog!!
                         scope.launch {
-                            repo.adminDeleteProduct(target.id)
-                            deletingProduct = null
-                            message = "تم حذف الصنف"
+                            repo.adminDeleteCatalogProduct(target.id)
+                            deletingCatalog = null
+                            message = "تم الحذف من الكتالوج"
                         }
                     }
                 ) { Text("حذف") }
             },
-            dismissButton = { TextButton(onClick = { deletingProduct = null }) { Text("إلغاء") } }
+            dismissButton = { TextButton(onClick = { deletingCatalog = null }) { Text("إلغاء") } }
+        )
+
+        if (showBatchRequestDialog) {
+            BatchStockRequestDialog(
+                catalog = catalog,
+                onDismiss = { showBatchRequestDialog = false },
+                onSubmit = { lines ->
+                    scope.launch {
+                        runCatching { repo.submitBatchStockRequest(user, lines) }
+                            .onSuccess { message = "تم إرسال الطلب (${lines.size} صنف) بانتظار موافقة الإدارة" }
+                            .onFailure { message = it.message ?: "تعذر إرسال الطلب" }
+                        showBatchRequestDialog = false
+                    }
+                }
+            )
+        }
+
+        if (editingRepProduct != null) {
+            EditRepStockDialog(
+                product = editingRepProduct!!,
+                onDismiss = { editingRepProduct = null },
+                onSave = { newStock ->
+                    val target = editingRepProduct!!
+                    scope.launch {
+                        repo.adminSaveProduct(target.copy(stock = newStock))
+                        editingRepProduct = null
+                        message = "تم تعديل الكمية"
+                    }
+                }
+            )
+        }
+
+        if (deletingRepProduct != null) AlertDialog(
+            onDismissRequest = { deletingRepProduct = null },
+            title = { Text("حذف مخزون المندوب") },
+            text = { Text("حذف \"${deletingRepProduct!!.name}\" من مخزون ${deletingRepProduct!!.ownerUsername}؟") },
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                    onClick = {
+                        val target = deletingRepProduct!!
+                        scope.launch {
+                            repo.adminDeleteProduct(target.id)
+                            deletingRepProduct = null
+                            message = "تم الحذف"
+                        }
+                    }
+                ) { Text("حذف") }
+            },
+            dismissButton = { TextButton(onClick = { deletingRepProduct = null }) { Text("إلغاء") } }
         )
 
         if (showInvoice) NewInvoiceDialog(
@@ -587,15 +754,13 @@ class MainActivity : ComponentActivity() {
             onDismiss = { showInvoice = false },
             onSave = { customer, phone, cart ->
                 scope.launch {
-                    runCatching {
-                        repo.createInvoiceWithStock(user, customer, phone, cart)
-                    }.onSuccess { inv ->
-                        showInvoice = false
-                        selectedInvoice = inv
-                        message = "تم حفظ الفاتورة رقم #${inv.invoiceNumber}"
-                    }.onFailure { error ->
-                        message = error.message ?: "تعذر حفظ الفاتورة"
-                    }
+                    runCatching { repo.createInvoiceWithStock(user, customer, phone, cart) }
+                        .onSuccess { inv ->
+                            showInvoice = false
+                            selectedInvoice = inv
+                            message = "تم حفظ الفاتورة رقم #${inv.invoiceNumber}"
+                        }
+                        .onFailure { error -> message = error.message ?: "تعذر حفظ الفاتورة" }
                 }
             }
         )
@@ -655,7 +820,7 @@ fun SummaryCard(title: String, value: String, modifier: Modifier = Modifier) {
 
 @Composable
 fun InvoiceList(invoices: List<CloudInvoice>, showRep: Boolean, onSelect: (CloudInvoice) -> Unit) {
-    LazyColumn {
+    LazyColumn(Modifier.fillMaxSize()) {
         items(invoices, key = { it.id }) { invoice ->
             ListItem(
                 headlineContent = { Text("فاتورة #${invoice.invoiceNumber}") },
@@ -703,136 +868,127 @@ fun InvoiceDetailsDialog(
 }
 
 @Composable
-fun AddOrRequestProductDialog(
-    isAdmin: Boolean,
-    reps: List<AppUser>,
-    defaultOwner: String,
+fun CatalogProductDialog(
+    existing: CatalogProduct?,
     onDismiss: () -> Unit,
-    onSave: (String, String, String, Double, Int) -> Unit
+    onSave: (CatalogProduct) -> Unit
 ) {
-    var owner by remember { mutableStateOf(defaultOwner) }
-    var name by remember { mutableStateOf("") }
-    var sku by remember { mutableStateOf("") }
-    var price by remember { mutableStateOf("") }
-    var stock by remember { mutableStateOf("") }
+    var name by remember { mutableStateOf(existing?.name ?: "") }
+    var sku by remember { mutableStateOf(existing?.sku ?: "") }
+    var price by remember { mutableStateOf(existing?.price?.toString() ?: "") }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(if (isAdmin) "إضافة منتج للمخزون" else "طلب إضافة بضاعة") },
+        title = { Text(if (existing == null) "إضافة صنف للكتالوج" else "تعديل الصنف والسعر") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (isAdmin && reps.isNotEmpty()) {
-                    Text("تخصيص للمندوب: $owner", style = MaterialTheme.typography.bodySmall)
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        FilterChip(selected = owner == defaultOwner, onClick = { owner = defaultOwner }, label = { Text("الإدارة") })
-                        reps.take(3).forEach { r ->
-                            FilterChip(selected = owner == r.username, onClick = { owner = r.username }, label = { Text(r.username) })
-                        }
-                    }
-                }
-                OutlinedTextField(name, { name = it }, label = { Text("اسم المنتج") })
+                OutlinedTextField(name, { name = it }, label = { Text("اسم الصنف") })
                 OutlinedTextField(sku, { sku = it }, label = { Text("رقم الصنف / الكود") })
                 OutlinedTextField(price, { price = it }, label = { Text("سعر البيع") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal))
-                OutlinedTextField(stock, { stock = it }, label = { Text("الكمية") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
             }
         },
         confirmButton = {
+            val validPrice = price.toDoubleOrNull()
             TextButton(
-                enabled = name.isNotBlank() && (price.toDoubleOrNull() ?: -1.0) >= 0 && (stock.toIntOrNull() ?: 0) > 0,
-                onClick = { onSave(owner, name.trim(), sku.trim(), price.toDouble(), stock.toInt()) }
-            ) { Text(if (isAdmin) "حفظ" else "إرسال للموافقة") }
+                enabled = name.isNotBlank() && validPrice != null && validPrice >= 0,
+                onClick = {
+                    onSave((existing ?: CatalogProduct()).copy(name = name.trim(), sku = sku.trim(), price = validPrice!!))
+                }
+            ) { Text("حفظ") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("إلغاء") } }
     )
 }
 
 @Composable
-fun RequestRestockDialog(
-    product: CloudProduct,
+fun BatchStockRequestDialog(
+    catalog: List<CatalogProduct>,
     onDismiss: () -> Unit,
-    onSubmit: (Int) -> Unit
+    onSubmit: (List<RequestLine>) -> Unit
 ) {
-    var qty by remember { mutableStateOf("") }
+    var quantities by remember { mutableStateOf(mapOf<String, Int>()) }
+    val selectedLines = catalog.mapNotNull { c ->
+        val q = quantities[c.id] ?: 0
+        if (q > 0) RequestLine(c.id, c.name, c.sku, c.price, q) else null
+    }
+
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("طلب زيادة مخزون: ${product.name}") },
+        title = { Text("طلب بضاعة من الإدارة") },
+        text = {
+            Column(Modifier.heightIn(max = 480.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (catalog.isEmpty()) {
+                    Text("لم تقم الإدارة بإضافة أصناف للكتالوج بعد.")
+                } else {
+                    Text("اختر الكميات المطلوبة للأصناف:", style = MaterialTheme.typography.bodySmall)
+                    LazyColumn(Modifier.weight(1f, fill = false), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(catalog, key = { it.id }) { c ->
+                            val q = quantities[c.id] ?: 0
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(c.name, style = MaterialTheme.typography.bodyMedium)
+                                    Text(money(c.price), style = MaterialTheme.typography.bodySmall)
+                                }
+                                IconButton(enabled = q > 0, onClick = { quantities = quantities + (c.id to (q - 1)) }) {
+                                    Icon(Icons.Default.Remove, null)
+                                }
+                                OutlinedTextField(
+                                    value = if (q == 0) "" else q.toString(),
+                                    onValueChange = { txt ->
+                                        val parsed = txt.toIntOrNull() ?: 0
+                                        quantities = quantities + (c.id to maxOf(0, parsed))
+                                    },
+                                    placeholder = { Text("0") },
+                                    singleLine = true,
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                    modifier = Modifier.width(64.dp)
+                                )
+                                IconButton(onClick = { quantities = quantities + (c.id to (q + 1)) }) {
+                                    Icon(Icons.Default.Add, null)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = selectedLines.isNotEmpty(),
+                onClick = { onSubmit(selectedLines) }
+            ) { Text("إرسال الطلب (${selectedLines.size})") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("إلغاء") } }
+    )
+}
+
+@Composable
+fun EditRepStockDialog(
+    product: CloudProduct,
+    onDismiss: () -> Unit,
+    onSave: (Int) -> Unit
+) {
+    var stock by remember { mutableStateOf(product.stock.toString()) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("تعديل كمية: ${product.name}") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("الكمية الحالية: ${product.stock}")
+                Text("المندوب: ${product.ownerUsername}")
                 OutlinedTextField(
-                    value = qty,
-                    onValueChange = { qty = it },
-                    label = { Text("الكمية المطلوب إضافتها") },
+                    value = stock,
+                    onValueChange = { stock = it },
+                    label = { Text("الكمية الحالية") },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
                 )
             }
         },
         confirmButton = {
-            TextButton(
-                enabled = (qty.toIntOrNull() ?: 0) > 0,
-                onClick = { onSubmit(qty.toInt()) }
-            ) { Text("إرسال للموافقة") }
-        },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("إلغاء") } }
-    )
-}
-
-@Composable
-fun EditProductDialog(
-    product: CloudProduct,
-    onDismiss: () -> Unit,
-    onSave: (CloudProduct) -> Unit
-) {
-    var name by remember { mutableStateOf(product.name) }
-    var sku by remember { mutableStateOf(product.sku) }
-    var price by remember { mutableStateOf(product.price.toString()) }
-    var stock by remember { mutableStateOf(product.stock.toString()) }
-    var adjustQty by remember { mutableStateOf("") }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("تعديل الصنف والمخزون") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(name, { name = it }, label = { Text("اسم المنتج") })
-                OutlinedTextField(sku, { sku = it }, label = { Text("رقم الصنف / الكود") })
-                OutlinedTextField(price, { price = it }, label = { Text("سعر البيع") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal))
-                OutlinedTextField(stock, { stock = it }, label = { Text("الكمية الحالية") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
-                HorizontalDivider()
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OutlinedTextField(
-                        value = adjustQty,
-                        onValueChange = { adjustQty = it },
-                        label = { Text("تعديل سريع") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        modifier = Modifier.weight(1f)
-                    )
-                    FilledTonalButton(
-                        enabled = (adjustQty.toIntOrNull() ?: 0) > 0,
-                        onClick = {
-                            stock = ((stock.toIntOrNull() ?: 0) + (adjustQty.toIntOrNull() ?: 0)).toString()
-                            adjustQty = ""
-                        }
-                    ) { Text("+") }
-                    OutlinedButton(
-                        enabled = (adjustQty.toIntOrNull() ?: 0) > 0,
-                        onClick = {
-                            stock = maxOf(0, (stock.toIntOrNull() ?: 0) - (adjustQty.toIntOrNull() ?: 0)).toString()
-                            adjustQty = ""
-                        }
-                    ) { Text("-") }
-                }
-            }
-        },
-        confirmButton = {
-            val validPrice = price.toDoubleOrNull()
-            val validStock = stock.toIntOrNull()
-            TextButton(
-                enabled = name.isNotBlank() && validPrice != null && validPrice >= 0 && validStock != null && validStock >= 0,
-                onClick = {
-                    onSave(product.copy(name = name.trim(), sku = sku.trim(), price = validPrice!!, stock = validStock!!))
-                }
-            ) { Text("حفظ") }
+            val valid = stock.toIntOrNull()
+            TextButton(enabled = valid != null && valid >= 0, onClick = { onSave(valid!!) }) { Text("حفظ") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("إلغاء") } }
     )
