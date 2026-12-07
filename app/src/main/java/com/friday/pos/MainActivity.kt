@@ -232,10 +232,20 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        LaunchedEffect(tab) {
+            runCatching { repo.fetchRefresh(user) }.onSuccess { bundle ->
+                catalog = bundle.catalog
+                products = bundle.products
+                requests = bundle.requests
+                invoices = bundle.invoices
+                if (isAdmin) allUsers = bundle.users
+            }
+        }
+
         // Real-time listeners
         DisposableEffect(user.username) {
             val uReg = repo.listenToUser(user.username) { fresh ->
-                if (fresh != null && !fresh.isActive) {
+                if (fresh != null && !fresh.active) {
                     onForceLogout("تم إيقاف حسابك من قِبل الإدارة")
                 }
             }
@@ -612,7 +622,7 @@ class MainActivity : ComponentActivity() {
                                                 }
                                                 if (u.username != "admin") {
                                                     Switch(
-                                                        checked = u.isActive,
+                                                        checked = u.active,
                                                         onCheckedChange = { active ->
                                                             scope.launch {
                                                                 repo.setUserActive(u.username, active)
