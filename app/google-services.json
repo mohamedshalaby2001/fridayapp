@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "475762693800",
+    "project_id": "friday-pos-74",
+    "storage_bucket": "friday-pos-74.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:475762693800:android:0f22bd6d8775a09cc8d49d",
+        "android_client_info": {
+          "package_name": "com.friday.pos"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyB_pjZrPeYTM9ijjhM8MGi9cg7K7vHmYmM"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
