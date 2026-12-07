@@ -143,28 +143,30 @@ class CloudRepo {
 
     fun listenStockRequests(user: AppUser, onUpdate: (List<StockRequest>) -> Unit): ListenerRegistration {
         val query = if (user.role == "admin") {
-            requestsCol.orderBy("createdAt", Query.Direction.DESCENDING)
+            requestsCol
         } else {
             requestsCol.whereEqualTo("repUsername", user.username)
         }
         return query.addSnapshotListener { snap, _ ->
-            val list = snap?.documents?.mapNotNull { doc ->
+            if (snap == null) return@addSnapshotListener
+            val list = snap.documents.mapNotNull { doc ->
                 doc.toObject(StockRequest::class.java)?.copy(id = doc.id)
-            }?.sortedByDescending { it.createdAt }.orEmpty()
+            }.sortedByDescending { it.createdAt }
             onUpdate(list)
         }
     }
 
     fun listenInvoices(user: AppUser, onUpdate: (List<CloudInvoice>) -> Unit): ListenerRegistration {
         val query = if (user.role == "admin") {
-            invoicesCol.orderBy("createdAt", Query.Direction.DESCENDING)
+            invoicesCol
         } else {
             invoicesCol.whereEqualTo("repUsername", user.username)
         }
         return query.addSnapshotListener { snap, _ ->
-            val list = snap?.documents?.mapNotNull { doc ->
+            if (snap == null) return@addSnapshotListener
+            val list = snap.documents.mapNotNull { doc ->
                 doc.toObject(CloudInvoice::class.java)?.copy(id = doc.id)
-            }?.sortedByDescending { it.createdAt }.orEmpty()
+            }.sortedByDescending { it.createdAt }
             onUpdate(list)
         }
     }
