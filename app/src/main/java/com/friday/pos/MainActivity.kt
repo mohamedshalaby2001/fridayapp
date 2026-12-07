@@ -44,6 +44,8 @@ class MainActivity : ComponentActivity() {
         var showAdd by remember { mutableStateOf(false) }
         var showInvoice by remember { mutableStateOf(false) }
         var showPrinter by remember { mutableStateOf(false) }
+        var editingProduct by remember { mutableStateOf<Product?>(null) }
+        var deletingProduct by remember { mutableStateOf<Product?>(null) }
         var selectedInvoice by remember { mutableStateOf<Invoice?>(null) }
         var selectedInvoiceLines by remember { mutableStateOf(emptyList<InvoiceLine>()) }
         var selectedPrinter by remember { mutableStateOf<BluetoothDevice?>(null) }
@@ -110,17 +112,77 @@ class MainActivity : ComponentActivity() {
                         }
                         1 -> {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
-                                Text("إدارة المنتجات", style = MaterialTheme.typography.titleLarge)
-                                Button(onClick = { showAdd = true }) { Text("إضافة") }
+                                Text("إدارة المخزون", style = MaterialTheme.typography.titleLarge)
+                                Button(onClick = { showAdd = true }) {
+                                    Icon(Icons.Default.Add, null)
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("إضافة صنف")
+                                }
                             }
-                            LazyColumn { items(products) { p ->
-                                ListItem(
-                                    headlineContent = { Text(p.name) },
-                                    supportingContent = { Text("المخزون: ${p.stock} | السعر: ${money(p.price)}") },
-                                    trailingContent = { Text(p.sku) }
-                                )
-                                HorizontalDivider()
-                            } }
+                            Spacer(Modifier.height(8.dp))
+                            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                items(products, key = { it.id }) { p ->
+                                    Card(modifier = Modifier.fillMaxWidth()) {
+                                        Column(Modifier.padding(12.dp)) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Column(Modifier.weight(1f)) {
+                                                    Text(p.name, style = MaterialTheme.typography.titleMedium)
+                                                    if (p.sku.isNotBlank()) {
+                                                        Text("كود: ${p.sku}", style = MaterialTheme.typography.bodySmall)
+                                                    }
+                                                    Text("السعر: ${money(p.price)}", style = MaterialTheme.typography.bodyMedium)
+                                                }
+                                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                                    IconButton(onClick = { editingProduct = p }) {
+                                                        Icon(Icons.Default.Edit, contentDescription = "تعديل")
+                                                    }
+                                                    IconButton(onClick = { deletingProduct = p }) {
+                                                        Icon(Icons.Default.Delete, contentDescription = "حذف", tint = MaterialTheme.colorScheme.error)
+                                                    }
+                                                }
+                                            }
+                                            Spacer(Modifier.height(6.dp))
+                                            HorizontalDivider()
+                                            Spacer(Modifier.height(6.dp))
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text("الكمية بالمخزون: ${p.stock}", style = MaterialTheme.typography.bodyLarge)
+                                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                                    FilledTonalIconButton(
+                                                        enabled = p.stock > 0,
+                                                        onClick = {
+                                                            scope.launch {
+                                                                dao.updateProduct(p.copy(stock = p.stock - 1))
+                                                                refresh()
+                                                            }
+                                                        }
+                                                    ) {
+                                                        Icon(Icons.Default.Remove, contentDescription = "تقليل")
+                                                    }
+                                                    Spacer(Modifier.width(6.dp))
+                                                    FilledTonalIconButton(
+                                                        onClick = {
+                                                            scope.launch {
+                                                                dao.updateProduct(p.copy(stock = p.stock + 1))
+                                                                refresh()
+                                                            }
+                                                        }
+                                                    ) {
+                                                        Icon(Icons.Default.Add, contentDescription = "زيادة")
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                         else -> {
                             Text("سجل الفواتير", style = MaterialTheme.typography.titleLarge)
@@ -173,6 +235,40 @@ class MainActivity : ComponentActivity() {
                         dao.addProduct(Product(name = name, sku = sku, price = price, stock = stock))
                         refresh(); showAdd = false
                     }
+                }
+            )
+            if (editingProduct != null) EditProductDialog(
+                product = editingProduct!!,
+                onDismiss = { editingProduct = null },
+                onSave = { updated ->
+                    scope.launch {
+                        dao.updateProduct(updated)
+                        refresh()
+                        editingProduct = null
+                        message = "تم تحديث الصنف"
+                    }
+                }
+            )
+            if (deletingProduct != null) AlertDialog(
+                onDismissRequest = { deletingProduct = null },
+                title = { Text("حذف الصنف") },
+                text = { Text("هل أنت متأكد من حذف \"${deletingProduct!!.name}\" من المخزون؟") },
+                confirmButton = {
+                    Button(
+                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                        onClick = {
+                            val target = deletingProduct!!
+                            scope.launch {
+                                dao.deleteProduct(target)
+                                refresh()
+                                deletingProduct = null
+                                message = "تم حذف الصنف"
+                            }
+                        }
+                    ) { Text("حذف") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { deletingProduct = null }) { Text("إلغاء") }
                 }
             )
             if (showInvoice) NewInvoiceDialog(
@@ -297,6 +393,72 @@ fun AddProductDialog(onDismiss: () -> Unit, onSave: (String, String, Double, Int
             OutlinedTextField(stock, { stock = it }, label = { Text("الكمية بالمخزون") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
         } },
         confirmButton = { TextButton(enabled = name.isNotBlank() && (price.toDoubleOrNull() ?: -1.0) >= 0 && (stock.toIntOrNull() ?: -1) >= 0, onClick = { onSave(name, sku, price.toDouble(), stock.toInt()) }) { Text("حفظ") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("إلغاء") } }
+    )
+}
+
+@Composable
+fun EditProductDialog(
+    product: Product,
+    onDismiss: () -> Unit,
+    onSave: (Product) -> Unit
+) {
+    var name by remember { mutableStateOf(product.name) }
+    var sku by remember { mutableStateOf(product.sku) }
+    var price by remember { mutableStateOf(product.price.toString()) }
+    var stock by remember { mutableStateOf(product.stock.toString()) }
+    var adjustQty by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("تعديل الصنف والمخزون") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(name, { name = it }, label = { Text("اسم المنتج") })
+                OutlinedTextField(sku, { sku = it }, label = { Text("رقم الصنف / الكود") })
+                OutlinedTextField(price, { price = it }, label = { Text("سعر البيع") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal))
+                OutlinedTextField(stock, { stock = it }, label = { Text("الكمية الحالية بالمخزون") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
+                HorizontalDivider()
+                Text("تعديل سريع للكمية (إضافة أو خصم):", style = MaterialTheme.typography.bodySmall)
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedTextField(
+                        value = adjustQty,
+                        onValueChange = { adjustQty = it },
+                        label = { Text("الكمية") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.weight(1f)
+                    )
+                    FilledTonalButton(
+                        enabled = (adjustQty.toIntOrNull() ?: 0) > 0,
+                        onClick = {
+                            val current = stock.toIntOrNull() ?: 0
+                            val delta = adjustQty.toIntOrNull() ?: 0
+                            stock = (current + delta).toString()
+                            adjustQty = ""
+                        }
+                    ) { Text("+ إضافة") }
+                    OutlinedButton(
+                        enabled = (adjustQty.toIntOrNull() ?: 0) > 0,
+                        onClick = {
+                            val current = stock.toIntOrNull() ?: 0
+                            val delta = adjustQty.toIntOrNull() ?: 0
+                            stock = maxOf(0, current - delta).toString()
+                            adjustQty = ""
+                        }
+                    ) { Text("- خصم") }
+                }
+            }
+        },
+        confirmButton = {
+            val validPrice = price.toDoubleOrNull()
+            val validStock = stock.toIntOrNull()
+            TextButton(
+                enabled = name.isNotBlank() && validPrice != null && validPrice >= 0 && validStock != null && validStock >= 0,
+                onClick = {
+                    onSave(product.copy(name = name.trim(), sku = sku.trim(), price = validPrice!!, stock = validStock!!))
+                }
+            ) { Text("حفظ التعديل") }
+        },
         dismissButton = { TextButton(onClick = onDismiss) { Text("إلغاء") } }
     )
 }
