@@ -36,6 +36,7 @@ interface FridayDao {
     @Query("SELECT * FROM products ORDER BY name") suspend fun products(): List<Product>
     @Insert suspend fun addProduct(product: Product): Long
     @Update suspend fun updateProduct(product: Product)
+@Delete suspend fun deleteProduct(product: Product)
     @Query("SELECT * FROM invoices ORDER BY createdAt DESC") suspend fun invoices(): List<Invoice>
     @Insert suspend fun addInvoice(invoice: Invoice): Long
     @Insert suspend fun addLines(lines: List<InvoiceLine>)
