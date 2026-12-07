@@ -4,6 +4,7 @@ import com.google.android.gms.tasks.Task
 import com.google.firebase.firestore.DocumentReference
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.ListenerRegistration
+import com.google.firebase.firestore.Source
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.security.MessageDigest
 import kotlin.coroutines.resume
@@ -16,7 +17,7 @@ data class AppUser(
     val repName: String = "",
     val repCode: String = "",
     val repPhone: String = "",
-    val isActive: Boolean = true
+    val active: Boolean = true
 )
 
 data class CatalogProduct(
@@ -110,7 +111,7 @@ class CloudRepo {
                 repName = "الإدارة",
                 repCode = "ADMIN",
                 repPhone = "",
-                isActive = true
+                active = true
             )
             usersCol.document("admin").set(admin).await()
         }
@@ -125,7 +126,7 @@ class CloudRepo {
         if (user.passwordHash != sha256(password)) {
             error("كلمة المرور غير صحيحة")
         }
-        if (!user.isActive) {
+        if (!user.active) {
             error("تم إيقاف حسابك، يرجى التواصل مع الإدارة")
         }
         return user
@@ -187,27 +188,27 @@ class CloudRepo {
     }
 
     suspend fun fetchRefresh(user: AppUser): RefreshBundle {
-        val cat = catalogCol.get().await().documents.mapNotNull {
+        val cat = catalogCol.get(Source.SERVER).await().documents.mapNotNull {
             it.toObject(CatalogProduct::class.java)?.copy(id = it.id)
         }.sortedBy { it.name }
 
         val prodQ = if (user.role == "admin") productsCol else productsCol.whereEqualTo("ownerUsername", user.username)
-        val prods = prodQ.get().await().documents.mapNotNull {
+        val prods = prodQ.get(Source.SERVER).await().documents.mapNotNull {
             it.toObject(CloudProduct::class.java)?.copy(id = it.id)
         }.sortedBy { it.name }
 
         val reqQ = if (user.role == "admin") requestsCol else requestsCol.whereEqualTo("repUsername", user.username)
-        val reqs = reqQ.get().await().documents.mapNotNull {
+        val reqs = reqQ.get(Source.SERVER).await().documents.mapNotNull {
             it.toObject(StockRequest::class.java)?.copy(id = it.id)
         }.sortedByDescending { it.createdAt }
 
         val invQ = if (user.role == "admin") invoicesCol else invoicesCol.whereEqualTo("repUsername", user.username)
-        val invs = invQ.get().await().documents.mapNotNull {
+        val invs = invQ.get(Source.SERVER).await().documents.mapNotNull {
             it.toObject(CloudInvoice::class.java)?.copy(id = it.id)
         }.sortedByDescending { it.createdAt }
 
         val users = if (user.role == "admin") {
-            usersCol.get().await().documents.mapNotNull { it.toObject(AppUser::class.java) }
+            usersCol.get(Source.SERVER).await().documents.mapNotNull { it.toObject(AppUser::class.java) }
                 .sortedBy { it.role != "admin" }
         } else emptyList()
 
@@ -233,13 +234,13 @@ class CloudRepo {
             repName = repName.trim(),
             repCode = repCode.trim(),
             repPhone = repPhone.trim(),
-            isActive = existing?.isActive ?: true
+            isActive = existing?.active ?: true
         )
         usersCol.document(clean).set(user).await()
     }
 
     suspend fun setUserActive(username: String, active: Boolean) {
-        usersCol.document(username).update("isActive", active).await()
+        usersCol.document(username).update("active", active).await()
     }
 
     suspend fun adminSaveCatalogProduct(product: CatalogProduct) {
@@ -386,7 +387,7 @@ class CloudRepo {
 
         db.runTransaction { tx ->
             val userSnap = tx.get(usersCol.document(user.username)).toObject(AppUser::class.java)
-            if (userSnap == null || !userSnap.isActive) {
+            if (userSnap == null || !userSnap.active) {
                 error("تم إيقاف حسابك، لا يمكن إتمام العملية")
             }
             val updates = mutableListOf<Pair<DocumentReference, Int>>()
