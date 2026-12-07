@@ -234,8 +234,7 @@ class CloudRepo {
             repName = repName.trim(),
             repCode = repCode.trim(),
             repPhone = repPhone.trim(),
-            isActive = existing?.active ?: true
-        )
+active = existing?.active ?: true        )
         usersCol.document(clean).set(user).await()
     }
 
